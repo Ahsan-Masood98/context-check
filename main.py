@@ -7,8 +7,9 @@ Usage:
 """
 
 import os
-import sys
+import argparse
 
+import openai
 import requests
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -35,6 +36,7 @@ Keep answers short: 2-4 sentences.
 </document>
 """
 
+
 # --------------------------------------------------
 # LOAD DOCUMENT
 # --------------------------------------------------
@@ -47,41 +49,43 @@ def load_text(source):
     with open(source, "r", encoding="utf-8") as file:
         return file.read()
 
+
 # --------------------------------------------------
 # CALCULATE API COST
 # --------------------------------------------------
-def cost_of(model, usage): #Calculate the real API cost using token usage.
+def cost_of(model, usage):  # Calculate the real API cost using token usage.
     price_in, price_out = PRICES.get(model, (0.0, 0.0))
     return (
-        usage.prompt_tokens * price_in
-        + usage.completion_tokens * price_out
+        usage.prompt_tokens * price_in + usage.completion_tokens * price_out
     ) / 1_000_000
 
 
 # --------------------------------------------------
-# ASK THE AI
-#   Send the whole conversation to the AI.
-#   Return (answer, usage).
+# Stream the answer to the screen, save it in the history. Return the usage (or None)
 # --------------------------------------------------
 def ask(client, model, history, question):
-    history.append({
-        "role": "user",
-        "content": question
-    })
-    
-    response = client.chat.completions.create(
+    history.append({"role": "user", "content": question})
+
+    stream = client.chat.completions.create(
         model=model,
         messages=history,
+        stream=True,
+        stream_options={"include_usage": True},
     )
 
-    answer = response.choices[0].message.content
+    answer = ""
+    usage = None
+    for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            piece = chunk.choices[0].delta.content
+            print(piece, end="", flush=True)
+            answer += piece
+        if chunk.usage:
+            usage = chunk.usage
 
-    history.append({
-        "role": "assistant",
-        "content": answer
-    })
+    history.append({"role": "assistant", "content": answer})
 
-    return answer, response.usage
+    return usage
 
 
 # --------------------------------------------------
@@ -89,114 +93,104 @@ def ask(client, model, history, question):
 # --------------------------------------------------
 def main():
     # Get document source
-    if len(sys.argv) > 1:
-        source = sys.argv[1]
-    else:
-        source = input("File or web address: ").strip()
+    load_dotenv()
+    parser = argparse.ArgumentParser(
+        description="Chat with a document using an AI model."
+    )
+    parser.add_argument("source", help="a .txt file or a web address")
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("LLM_MODEL"),
+        help="which model to use (default: LLM_MODEL from .env)",
+    )
+    args = parser.parse_args()
 
     # Load document
     try:
-        text = load_text(source)
+        text = load_text(args.source)
     except FileNotFoundError:
-        print(f"Could not find {source}. Check the file name.")
+        print(
+            f"Could not find {args.source}. Check the name and the folder you are in."
+        )
         return
     except UnicodeDecodeError:
-        print("The file doesn't appear to be a plain text file.")
+        print(f"{args.source} doesn't look like a plain text file.")
         return
     except requests.exceptions.RequestException as error:
-        print(f"Could not load the document: {error}")
+        print(f"Could not download {args.source}")
+        print(f"Reason: {error}")
         return
 
     if not text.strip():
         print("The document is empty.")
         return
 
-    print(f"\nLoaded {len(text):,} characters.")
-
     # Check environment settings
     load_dotenv()
 
-    for name in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
+    for name in ("LLM_API_KEY", "LLM_BASE_URL"):
         if not os.environ.get(name):
-            print(f"{name} is missing. Add it to your .env file.")
+            print(f"{name}is missing. Add it to your .env file (see .env.example).")
             return
+    if not args.model:
+        print("No model chosen. Add LLM_MODEL to .env or use --model.")
+        return
 
     # Initialize client
     client = OpenAI(
-        api_key=os.environ["LLM_API_KEY"],
-        base_url=os.environ["LLM_BASE_URL"]
+        api_key=os.environ["LLM_API_KEY"], base_url=os.environ["LLM_BASE_URL"]
     )
-    model = os.environ["LLM_MODEL"]
-    print(f"Using {model}.")
 
     # Start conversation with system prompt
-    history = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT.format(document=text)
-        }
-    ]
-
-    print("\nAsk a question, or type 'quit' to stop.")
+    history = [{"role": "system", "content": SYSTEM_PROMPT.format(document=text)}]
+    total = 0.0
+    print(
+        f"Loaded {len(text):,} characters. Using {args.model}. \nAsk a question, or type 'quit'."
+    )
 
     # Chat loop
     while True:
         question = input("\nYou: ").strip()
-
         if question.lower() in ("quit", "exit", "q"):
-            print("Goodbye!")
             break
-
         if not question:
             continue
 
         # Ask AI and handle errors
+        print("AI: ", end="")
         try:
-            answer, usage = ask(
-                client,
-                model,
-                history,
-                question
-            )
-
+            usage = ask(client, args.model, history, question)
         except openai.AuthenticationError:
             print("Your API key is wrong. Check LLM_API_KEY in .env.")
             break
-
         except openai.RateLimitError:
             print(
-                "Too many requests (or the free quota is used up). "
-                "Wait a minute and try again."
+                "Too many requests (or the free quota is used up). Wait a minute and try again."
             )
             history.pop()
             continue
-
         except openai.APIStatusError as error:
             print(
-                f"The provider returned an error "
-                f"({error.status_code}): {error.message}"
+                f"The provider returned an error ({error.status_code}): {error.message}"
             )
             history.pop()
             continue
-
         except openai.APIConnectionError:
             print(
-                "Could not reach the provider. "
-                "Check your internet and LLM_BASE_URL."
+                "Could not reach the provider. Check your internet connection and LLM_BASE_URL."
             )
             history.pop()
             continue
 
         # Display response
-        print(f"\nAI: {answer}")
-
-        # Display token usage and cost
-        print(
-            f"[{usage.prompt_tokens:,} in · "
-            f"{usage.completion_tokens:,} out · "
-            f"${cost_of(model, usage):.4f}]"
-        )
-
+        if usage:
+            cost = cost_of(args.model, usage)
+            total += cost
+            print(
+                f"\n[{usage.prompt_tokens:,} in · {usage.completion_tokens:,} out · "
+                f"${cost:.4f} · total ${total:.4f}]"
+            )
+        print(f"Session cost: ${total:.4f}")
 
 if __name__ == "__main__":
     main()
