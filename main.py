@@ -63,13 +63,14 @@ def cost_of(model, usage):  # Calculate the real API cost using token usage.
 # --------------------------------------------------
 # Stream the answer to the screen, save it in the history. Return the usage (or None)
 # --------------------------------------------------
-def ask(client, model, history, question):
+def ask(client, model, history, question, effort):
     history.append({"role": "user", "content": question})
 
     stream = client.chat.completions.create(
         model=model,
         messages=history,
         stream=True,
+        reasoning_effort=effort,
         stream_options={"include_usage": True},
     )
 
@@ -102,6 +103,12 @@ def main():
         "--model",
         default=os.environ.get("LLM_MODEL"),
         help="which model to use (default: LLM_MODEL from .env)",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=["low", "medium", "high"],
+        default="medium",
+        help="reasoning effort level",
     )
     args = parser.parse_args()
 
@@ -145,7 +152,7 @@ def main():
     history = [{"role": "system", "content": SYSTEM_PROMPT.format(document=text)}]
     total = 0.0
     print(
-        f"Loaded {len(text):,} characters. Using {args.model}. \nAsk a question, or type 'quit'."
+        f"Loaded {len(text):,} characters. Using {args.model} and effor {args.effort}. \nAsk a question, or type 'quit'."
     )
 
     # Chat loop
@@ -159,7 +166,7 @@ def main():
         # Ask AI and handle errors
         print("AI: ", end="")
         try:
-            usage = ask(client, args.model, history, question)
+            usage = ask(client, args.model, history, question, args.effort)
         except openai.AuthenticationError:
             print("Your API key is wrong. Check LLM_API_KEY in .env.")
             break
